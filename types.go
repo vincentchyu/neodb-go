@@ -1,6 +1,9 @@
 package neodb
 
 import (
+	"bytes"
+	"cmp"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -18,6 +21,10 @@ const (
 	CategoryGame        Category = "game"
 	CategoryPodcast     Category = "podcast"
 	CategoryPerformance Category = "performance"
+	CategoryPeople      Category = "people"
+	CategoryCollection  Category = "collection"
+	// CategoryMovieTV 仅用于目录搜索接口，表示同时检索电影与剧集。
+	CategoryMovieTV Category = "movie,tv"
 )
 
 // ShelfType 表示用户在 NeoDB 书影音架上的标记状态。
@@ -39,6 +46,25 @@ const (
 	PostTypeReview  PostType = "review"
 	PostTypeMark    PostType = "mark"
 )
+
+// ProgressType 表示书影音等作品的进度计量单位。
+type ProgressType string
+
+const (
+	ProgressPage       ProgressType = "page"
+	ProgressChapter    ProgressType = "chapter"
+	ProgressPart       ProgressType = "part"
+	ProgressEpisode    ProgressType = "episode"
+	ProgressTrack      ProgressType = "track"
+	ProgressCycle      ProgressType = "cycle"
+	ProgressTimestamp  ProgressType = "timestamp"
+	ProgressPercentage ProgressType = "percentage"
+)
+
+// ActionResult 表示 NeoDB 写操作或删除接口返回的通用结果（对齐 Result Schema）。
+type ActionResult struct {
+	Message string `json:"message,omitempty"`
+}
 
 // DefaultZHLangPriority 定义提取中文多语言字段时的默认优先级顺序。
 var DefaultZHLangPriority = []string{"zh-cn", "zh-hans", "zh", "zh-hant", "zh-tw", "zh-hk"}
@@ -95,19 +121,13 @@ type Item struct {
 
 // LocalizedTitleZH 按简体优先顺序返回条目中文标题，若缺失则回退至 DisplayTitle 或 Title。
 func (i Item) LocalizedTitleZH() string {
-	fallback := i.DisplayTitle
-	if fallback == "" {
-		fallback = i.Title
-	}
+	fallback := cmp.Or(i.DisplayTitle, i.Title)
 	return PickLocalizedText(fallback, i.LocalizedTitle, DefaultZHLangPriority...)
 }
 
 // LocalizedDescriptionZH 按简体优先顺序返回条目中文简介，若缺失则回退至 Description 或 Brief。
 func (i Item) LocalizedDescriptionZH() string {
-	fallback := i.Description
-	if fallback == "" {
-		fallback = i.Brief
-	}
+	fallback := cmp.Or(i.Description, i.Brief)
 	return PickLocalizedText(fallback, i.LocalizedDescription, DefaultZHLangPriority...)
 }
 
@@ -150,14 +170,19 @@ type Album struct {
 type ItemDetail struct {
 	Item
 	ReleaseDate string `json:"release_date"`
+	OpeningDate string `json:"opening_date,omitempty"`
 	Year        int    `json:"year"`
+	ReleaseYear int    `json:"release_year,omitzero"`
 	PubYear     int    `json:"pub_year"`
 	PubMonth    int    `json:"pub_month"`
 }
 
-// BestReleaseDate 提取最完整的发行或出版日期字符串（按 release_date -> pub_year-pub_month -> year -> pub_year 降级）。
+// BestReleaseDate 提取最完整的发行或出版日期字符串（按 release_date -> opening_date -> pub_year-pub_month -> year -> release_year -> pub_year 降级）。
 func (d ItemDetail) BestReleaseDate() string {
 	if trimmed := strings.TrimSpace(d.ReleaseDate); trimmed != "" {
+		return trimmed
+	}
+	if trimmed := strings.TrimSpace(d.OpeningDate); trimmed != "" {
 		return trimmed
 	}
 	if d.PubYear > 0 && d.PubMonth > 0 {
@@ -166,21 +191,151 @@ func (d ItemDetail) BestReleaseDate() string {
 	if d.Year > 0 {
 		return fmt.Sprintf("%04d", d.Year)
 	}
+	if d.ReleaseYear > 0 {
+		return fmt.Sprintf("%04d", d.ReleaseYear)
+	}
 	if d.PubYear > 0 {
 		return fmt.Sprintf("%04d", d.PubYear)
 	}
 	return ""
 }
 
+// AccountField 表示联邦账号资料页中的自定义扩展属性条目。
+type AccountField struct {
+	Name       string  `json:"name"`
+	Value      string  `json:"value"`
+	VerifiedAt *string `json:"verified_at,omitempty"`
+}
+
+// CustomEmoji 表示帖子或账号资料中引用的自定义表情。
+type CustomEmoji struct {
+	Shortcode       string `json:"shortcode"`
+	URL             string `json:"url"`
+	StaticURL       string `json:"static_url"`
+	VisibleInPicker bool   `json:"visible_in_picker,omitzero"`
+	Category        string `json:"category,omitempty"`
+}
+
+// MediaAttachment 表示动态中携带的媒体附件。
+type MediaAttachment struct {
+	ID          string         `json:"id"`
+	Type        string         `json:"type"`
+	URL         string         `json:"url"`
+	PreviewURL  string         `json:"preview_url"`
+	RemoteURL   *string        `json:"remote_url,omitempty"`
+	Meta        map[string]any `json:"meta,omitempty"`
+	Description *string        `json:"description,omitempty"`
+	Blurhash    *string        `json:"blurhash,omitempty"`
+}
+
+// StatusMention 表示动态中被提及的用户。
+type StatusMention struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	URL      string `json:"url"`
+	Acct     string `json:"acct"`
+}
+
+// StatusTag 表示动态正文挂载的 Hashtag 标签。
+type StatusTag struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+// StatusApplication 表示发布动态的客户端应用元数据。
+type StatusApplication struct {
+	Name    *string `json:"name,omitempty"`
+	Website *string `json:"website,omitempty"`
+}
+
+// AccountMoved 兼容 OpenAPI 中 Account.moved 的多态定义（boolean | Account | null）。
+type AccountMoved struct {
+	Account *Account
+	Moved   bool
+}
+
+// UnmarshalJSON 兼容处理联邦账号迁移字段的布尔值、嵌套账号对象与 null。
+func (m *AccountMoved) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*m = AccountMoved{}
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var acc Account
+		if err := json.Unmarshal(trimmed, &acc); err != nil {
+			return err
+		}
+		m.Account = &acc
+		m.Moved = true
+		return nil
+	}
+	var flag bool
+	if err := json.Unmarshal(trimmed, &flag); err != nil {
+		return err
+	}
+	m.Account = nil
+	m.Moved = flag
+	return nil
+}
+
+// MarshalJSON 按当前承载值还原为嵌套账号对象或布尔状态。
+func (m AccountMoved) MarshalJSON() ([]byte, error) {
+	if m.Account != nil {
+		return json.Marshal(m.Account)
+	}
+	return json.Marshal(m.Moved)
+}
+
+// FlexibleList 兼容 NeoDB / Fediverse 接口中同一字段返回 JSON 数组、单对象或 null 的异构形态。
+type FlexibleList[T any] []T
+
+// UnmarshalJSON 在遇到单对象时自动包装为单元素切片，遇到 null 时置为 nil。
+func (l *FlexibleList[T]) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*l = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var items []T
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return err
+		}
+		*l = items
+		return nil
+	}
+	var single T
+	if err := json.Unmarshal(trimmed, &single); err != nil {
+		return err
+	}
+	*l = []T{single}
+	return nil
+}
+
 // Account 表示发布动态或评论的 NeoDB / Fediverse 账号信息。
 type Account struct {
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	Acct        string `json:"acct"`
-	URL         string `json:"url"`
-	DisplayName string `json:"display_name"`
-	Note        string `json:"note"`
-	Avatar      string `json:"avatar"`
+	ID           string         `json:"id"`
+	Username     string         `json:"username"`
+	Acct         string         `json:"acct"`
+	URL          string         `json:"url"`
+	DisplayName  string         `json:"display_name"`
+	Note         string         `json:"note"`
+	Avatar       string         `json:"avatar"`
+	AvatarStatic string         `json:"avatar_static,omitempty"`
+	Header       string         `json:"header,omitempty"`
+	HeaderStatic string         `json:"header_static,omitempty"`
+	Locked       bool           `json:"locked,omitzero"`
+	Fields       []AccountField `json:"fields,omitempty"`
+	Emojis       []CustomEmoji  `json:"emojis,omitempty"`
+	Bot          bool           `json:"bot,omitzero"`
+	Group        bool           `json:"group,omitzero"`
+	Discoverable bool           `json:"discoverable,omitzero"`
+	Indexable    bool           `json:"indexable,omitzero"`
+	Moved        *AccountMoved  `json:"moved,omitempty"`
+	Suspended    bool           `json:"suspended,omitzero"`
+	Limited      bool           `json:"limited,omitzero"`
+	CreatedAt    string         `json:"created_at,omitempty"`
 }
 
 // ExtNeoDBTag 表示动态关联的 NeoDB 条目卡片标签。
@@ -210,28 +365,40 @@ type ExtNeoDBRelation struct {
 
 // ExtNeoDB 封装 Mastodon 兼容帖子对象中的 NeoDB 结构化扩展字段。
 type ExtNeoDB struct {
-	Tag         []ExtNeoDBTag      `json:"tag,omitempty"`
-	RelatedWith []ExtNeoDBRelation `json:"relatedWith,omitempty"`
+	Tag         FlexibleList[ExtNeoDBTag]      `json:"tag,omitempty"`
+	RelatedWith FlexibleList[ExtNeoDBRelation] `json:"relatedWith,omitempty"`
 }
 
 // Post 表示条目动态接口返回的 Mastodon 兼容帖子与 NeoDB 结构化评价。
 type Post struct {
-	ID              string    `json:"id"`
-	URI             string    `json:"uri"`
-	CreatedAt       time.Time `json:"created_at"`
-	Account         Account   `json:"account"`
-	Content         string    `json:"content"`
-	Visibility      string    `json:"visibility"`
-	Sensitive       bool      `json:"sensitive"`
-	SpoilerText     string    `json:"spoiler_text"`
-	FavouritesCount int       `json:"favourites_count"`
-	ReblogsCount    int       `json:"reblogs_count"`
-	RepliesCount    int       `json:"replies_count"`
-	URL             string    `json:"url"`
-	Language        string    `json:"language"`
-	Text            string    `json:"text"`
-	EditedAt        *string   `json:"edited_at"`
-	ExtNeoDB        *ExtNeoDB `json:"ext_neodb,omitempty"`
+	ID                 string             `json:"id"`
+	URI                string             `json:"uri"`
+	CreatedAt          time.Time          `json:"created_at"`
+	Account            Account            `json:"account"`
+	Content            string             `json:"content"`
+	Visibility         string             `json:"visibility"`
+	Sensitive          bool               `json:"sensitive"`
+	SpoilerText        string             `json:"spoiler_text"`
+	MediaAttachments   []MediaAttachment  `json:"media_attachments,omitempty"`
+	Mentions           []StatusMention    `json:"mentions,omitempty"`
+	Tags               []StatusTag        `json:"tags,omitempty"`
+	Emojis             []CustomEmoji      `json:"emojis,omitempty"`
+	FavouritesCount    int                `json:"favourites_count"`
+	ReblogsCount       int                `json:"reblogs_count"`
+	RepliesCount       int                `json:"replies_count"`
+	URL                string             `json:"url"`
+	InReplyToID        *string            `json:"in_reply_to_id,omitempty"`
+	InReplyToAccountID *string            `json:"in_reply_to_account_id,omitempty"`
+	Language           string             `json:"language"`
+	Text               string             `json:"text"`
+	EditedAt           *string            `json:"edited_at"`
+	Favourited         bool               `json:"favourited,omitzero"`
+	Reblogged          bool               `json:"reblogged,omitzero"`
+	Muted              bool               `json:"muted,omitzero"`
+	Bookmarked         bool               `json:"bookmarked,omitzero"`
+	Pinned             bool               `json:"pinned,omitzero"`
+	Application        *StatusApplication `json:"application,omitempty"`
+	ExtNeoDB           *ExtNeoDB          `json:"ext_neodb,omitempty"`
 }
 
 // ExtractComment 从结构化 ext_neodb.relatedWith 中提取无 HTML 噪声的纯文本短评内容。
@@ -290,27 +457,47 @@ func (p Post) ExtractShelfStatus() string {
 	return p.ExtNeoDB.RelatedWith[idx].Status
 }
 
-// ShelfRecord 表示用户书影音架中的单条收藏/标记记录。
-type ShelfRecord struct {
-	ShelfType   string    `json:"shelf_type"`
-	Visibility  int       `json:"visibility"`
-	PostID      int64     `json:"post_id"`
-	Item        Item      `json:"item"`
-	CreatedTime time.Time `json:"created_time"`
-	CommentText *string   `json:"comment_text,omitempty"`
-	RatingGrade *int      `json:"rating_grade,omitzero"`
-	Tags        []string  `json:"tags,omitempty"`
+// UserIdentity 表示 NeoDB 用户公开身份摘要（对齐 UserIdentitySchema）。
+type UserIdentity struct {
+	Username    string `json:"username"`
+	URL         string `json:"url"`
+	DisplayName string `json:"display_name"`
+	Avatar      string `json:"avatar"`
 }
 
-// Collection 表示 NeoDB 用户创建的歌单、书单或片单摘要。
+// ShelfRecord 表示用户书影音架中的单条收藏/标记记录（对齐 MarkSchema）。
+type ShelfRecord struct {
+	ShelfType   string        `json:"shelf_type"`
+	Visibility  int           `json:"visibility"`
+	PostID      int64         `json:"post_id"` // OpenAPI MarkSchema.post_id 允许为 null（反序列化为零值 0），保持 int64 以兼容现有调用方。
+	Item        Item          `json:"item"`
+	Owner       *UserIdentity `json:"owner,omitempty"`
+	CreatedTime time.Time     `json:"created_time"`
+	CommentText *string       `json:"comment_text,omitempty"`
+	RatingGrade *int          `json:"rating_grade,omitzero"`
+	Tags        []string      `json:"tags,omitempty"`
+}
+
+// Collection 表示 NeoDB 用户创建的歌单、书单或片单摘要（对齐 CollectionSchema）。
 type Collection struct {
-	UUID          string    `json:"uuid"`
-	Title         string    `json:"title"`
-	Brief         string    `json:"brief"`
-	URL           string    `json:"url"`
-	CoverImageURL string    `json:"cover_image_url"`
-	CreatedTime   time.Time `json:"created_time"`
-	UpdatedTime   time.Time `json:"updated_time"`
+	ID                  string         `json:"id,omitempty"`
+	UUID                string         `json:"uuid"`
+	URL                 string         `json:"url"`
+	APIURL              string         `json:"api_url,omitempty"`
+	Visibility          int            `json:"visibility,omitzero"`
+	PostID              *int64         `json:"post_id,omitzero"`
+	CreatedTime         time.Time      `json:"created_time"`
+	UpdatedTime         time.Time      `json:"updated_time,omitzero"`
+	Title               string         `json:"title"`
+	Brief               string         `json:"brief"`
+	Description         string         `json:"description,omitempty"`
+	CoverImageURL       string         `json:"cover_image_url"`
+	Cover               string         `json:"cover,omitempty"`
+	HTMLContent         string         `json:"html_content,omitempty"`
+	IsDynamic           bool           `json:"is_dynamic,omitzero"`
+	Query               *string        `json:"query,omitempty"`
+	ItemCountByCategory map[string]int `json:"item_count_by_category,omitempty"`
+	Owner               *UserIdentity  `json:"owner,omitempty"`
 }
 
 // FetchResult 表示通过外部链接反查 NeoDB 条目的结果；当远端触发异步抓取时 StatusCode 为 202 且 Item 为 nil。

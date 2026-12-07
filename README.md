@@ -5,11 +5,19 @@
 ## 特性
 
 - **零外部依赖**：仅使用 Go 标准库（Go 1.24+），可直接嵌入任意项目。
-- **公开接口开箱即用**：支持 `Search`、`GetAlbum`、`GetItemDetail`、`ListItemPosts`、`ListItemCollections`、`GetSimilarItems`、`FetchByURL`。
+- **OpenAPI 权威契约对齐**：所有接口与数据模型严格对齐 NeoDB 官方 [OpenAPI 文档](https://neodb.social/api/openapi.json)，并对 `ext_neodb.tag` / `relatedWith`、账号 `moved` 等联邦异构 JSON 字段内置容错解析。
+- **公开接口开箱即用**：
+  - 目录与详情：`Search`、`GetAlbum`、`GetItemDetail`、`GetPeople`、`ListItemPosts`、`GetSimilarItems`、`FetchByURL`
+  - 热门榜单：`ListTrending`、`ListTrendingCollections`、`ListTrendingTags`、`ListCatalogGallery`
+  - 公开集合与用户：`GetCollection`、`ListCollectionItems`、`ListItemCollections`、`SearchCollections`、`ListUserCollections`、`GetUser`、`ListUserShelf`、`GetReview`
 - **结构化中文与评论提纯**：
   - `Item.LocalizedTitleZH()` / `Item.LocalizedDescriptionZH()`：按简体中文优先序提取多语言标题与简介。
   - `Post.ExtractComment()` / `ExtractReview()` / `ExtractRating()` / `ExtractShelfStatus()`：直接从 `ext_neodb.relatedWith` 提取无 HTML 噪声的纯文本短评、Markdown 长评与 1~10 分制评分。
-- **个人书影音同步**：支持 `ListMyShelf`、`ListAllMyShelf` 自动分页与 `ListUserShelf`。
+- **个人读写闭环（需 Token）**：
+  - 账号与设置：`GetMe`、`GetMyPreference`、`GetTokenInfo`
+  - 书影音架与进度：`ListMyShelf`、`ListAllMyShelf`、`GetMyMark`、`GetMyMarksByItems`、`MarkItem`、`DeleteMark`、`ListMyMarkLogs`、`GetItemProgress`、`SetItemProgress`、`DeleteItemProgress`
+  - 长评与笔记：`ListMyReviews`、`GetMyReviewByItem`、`UpsertReview`、`DeleteReview`、`ListItemNotes`、`CreateItemNote`、`UpdateNote`、`DeleteNote`
+  - 个人集合管理：`ListMyCollections`、`CreateCollection`、`UpdateCollection`、`DeleteCollection`、`AddCollectionItem`、`UpdateCollectionItemNote`、`DeleteCollectionItem`、`ReorderCollectionItems`
 - **可观测性与限速扩展**：通过 `WithHTTPClient` 注入带 OTel / Tracing 能力的 `*http.Client`，通过 `WithRequestInterval` 礼貌限速。
 
 ## 安装

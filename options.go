@@ -10,7 +10,7 @@ const (
 	// DefaultBaseURL 为 NeoDB 官方默认 API 基址。
 	DefaultBaseURL = "https://neodb.social/api"
 	// DefaultUserAgent 为客户端默认携带的 User-Agent 标识。
-	DefaultUserAgent = "neodb-go/0.1"
+	DefaultUserAgent = "neodb-go/0.2"
 	// DefaultTimeout 为内置 HTTP 客户端的默认请求超时时间。
 	DefaultTimeout = 15 * time.Second
 )

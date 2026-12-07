@@ -1,6 +1,7 @@
 package neodb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -34,7 +35,7 @@ func (c *Client) Search(ctx context.Context, params SearchParams) (*PagedRespons
 	}
 
 	var resp PagedResponse[Item]
-	if _, _, err := c.doJSON(ctx, http.MethodGet, "/catalog/search", query, false, &resp); err != nil {
+	if _, _, err := c.doJSON(ctx, http.MethodGet, "/catalog/search", query, nil, false, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -49,7 +50,7 @@ func (c *Client) GetAlbum(ctx context.Context, uuid string) (*Album, error) {
 
 	var album Album
 	endpoint := fmt.Sprintf("/album/%s", url.PathEscape(trimmedUUID))
-	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, false, &album); err != nil {
+	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil, false, &album); err != nil {
 		return nil, err
 	}
 	return &album, nil
@@ -68,13 +69,48 @@ func (c *Client) GetItemDetail(ctx context.Context, category Category, uuid stri
 
 	var detail ItemDetail
 	endpoint := fmt.Sprintf("/%s/%s", segment, url.PathEscape(trimmedUUID))
-	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, false, &detail); err != nil {
+	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil, false, &detail); err != nil {
 		return nil, err
 	}
 	return &detail, nil
 }
 
+// People 表示 NeoDB 人物或机构条目详情（对齐 PeopleSchema）。
+type People struct {
+	ID            string          `json:"id"`
+	UUID          string          `json:"uuid"`
+	URL           string          `json:"url"`
+	APIURL        string          `json:"api_url"`
+	PeopleType    string          `json:"people_type"`
+	DisplayName   string          `json:"display_name"`
+	Name          string          `json:"name"`
+	Bio           string          `json:"bio,omitempty"`
+	LocalizedName []LocalizedText `json:"localized_name,omitempty"`
+	LocalizedBio  []LocalizedText `json:"localized_bio,omitempty"`
+	CoverImageURL string          `json:"cover_image_url"`
+	BirthDate     *string         `json:"birth_date,omitempty"`
+	DeathDate     *string         `json:"death_date,omitempty"`
+	OfficialSite  *string         `json:"official_site,omitempty"`
+	IMDB          *string         `json:"imdb,omitempty"`
+}
+
+// GetPeople 按 UUID 获取公开人物或机构条目详情。
+func (c *Client) GetPeople(ctx context.Context, peopleUUID string) (*People, error) {
+	trimmedUUID := strings.TrimSpace(peopleUUID)
+	if trimmedUUID == "" {
+		return nil, ErrEmptyUUID
+	}
+
+	var people People
+	endpoint := fmt.Sprintf("/people/%s", url.PathEscape(trimmedUUID))
+	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, nil, nil, false, &people); err != nil {
+		return nil, err
+	}
+	return &people, nil
+}
+
 // GetSimilarItems 获取与指定条目相似的推荐作品列表。
+// 对齐 OpenAPI RecommendationResult（{"data": [...], "pages": ..., "count": ...}），同时兼容纯数组格式。
 func (c *Client) GetSimilarItems(ctx context.Context, uuid string, limit int) ([]Item, error) {
 	trimmedUUID := strings.TrimSpace(uuid)
 	if trimmedUUID == "" {
@@ -86,40 +122,29 @@ func (c *Client) GetSimilarItems(ctx context.Context, uuid string, limit int) ([
 		query.Set("limit", strconv.Itoa(limit))
 	}
 
-	var items []Item
 	endpoint := fmt.Sprintf("/catalog/item/%s/similar", url.PathEscape(trimmedUUID))
-	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, query, false, &items); err != nil {
+	_, body, err := c.doJSON(ctx, http.MethodGet, endpoint, query, nil, false, nil)
+	if err != nil {
 		return nil, err
 	}
-	return items, nil
-}
 
-// ListItemCollections 分页查询包含指定条目的公开歌单/片单。
-func (c *Client) ListItemCollections(
-	ctx context.Context,
-	uuid string,
-	page int,
-	pageSize int,
-) (*PagedResponse[Collection], error) {
-	trimmedUUID := strings.TrimSpace(uuid)
-	if trimmedUUID == "" {
-		return nil, ErrEmptyUUID
+	trimmedBody := bytes.TrimSpace(body)
+	if len(trimmedBody) == 0 {
+		return []Item{}, nil
+	}
+	if trimmedBody[0] == '[' {
+		var items []Item
+		if unmarshalErr := json.Unmarshal(trimmedBody, &items); unmarshalErr != nil {
+			return nil, fmt.Errorf("neodb: 解析相似条目数组失败: %w", unmarshalErr)
+		}
+		return items, nil
 	}
 
-	query := url.Values{}
-	if page > 0 {
-		query.Set("page", strconv.Itoa(page))
+	var resp PagedResponse[Item]
+	if unmarshalErr := json.Unmarshal(trimmedBody, &resp); unmarshalErr != nil {
+		return nil, fmt.Errorf("neodb: 解析相似条目推荐结果失败: %w", unmarshalErr)
 	}
-	if pageSize > 0 {
-		query.Set("page_size", strconv.Itoa(pageSize))
-	}
-
-	var resp PagedResponse[Collection]
-	endpoint := fmt.Sprintf("/item/%s/collection/", url.PathEscape(trimmedUUID))
-	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, query, false, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return resp.Data, nil
 }
 
 // FetchByURL 通过外部支持的站点链接（如豆瓣、MusicBrainz、Spotify）反查或触发抓取条目。
@@ -133,7 +158,7 @@ func (c *Client) FetchByURL(ctx context.Context, targetURL string) (*FetchResult
 	query := url.Values{}
 	query.Set("url", trimmedURL)
 
-	statusCode, body, err := c.doJSON(ctx, http.MethodGet, "/catalog/fetch", query, false, nil)
+	statusCode, body, err := c.doJSON(ctx, http.MethodGet, "/catalog/fetch", query, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +170,7 @@ func (c *Client) FetchByURL(ctx context.Context, targetURL string) (*FetchResult
 		}
 		if len(body) > 0 {
 			if unmarshalErr := json.Unmarshal(body, &asyncPayload); unmarshalErr != nil {
-				return nil, fmt.Errorf("neodb: decode fetch accepted payload: %w", unmarshalErr)
+				return nil, fmt.Errorf("neodb: 解析异步抓取响应失败: %w", unmarshalErr)
 			}
 		}
 		result.Message = asyncPayload.Message
@@ -155,7 +180,7 @@ func (c *Client) FetchByURL(ctx context.Context, targetURL string) (*FetchResult
 	if len(body) > 0 {
 		var item Item
 		if unmarshalErr := json.Unmarshal(body, &item); unmarshalErr != nil {
-			return nil, fmt.Errorf("neodb: decode fetch item payload: %w", unmarshalErr)
+			return nil, fmt.Errorf("neodb: 解析抓取条目响应失败: %w", unmarshalErr)
 		}
 		result.Item = &item
 	}

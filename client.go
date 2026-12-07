@@ -1,13 +1,16 @@
 package neodb
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -79,12 +82,13 @@ func (c *Client) waitRateLimit(ctx context.Context) error {
 	return nil
 }
 
-// doJSON 执行 HTTP JSON 请求并在非 2xx 状态下返回结构化的 *APIError。
+// doJSON 执行 HTTP JSON 请求（支持可选 JSON 请求体），并在非 2xx 状态下返回结构化的 *APIError。
 func (c *Client) doJSON(
 	ctx context.Context,
 	method string,
 	endpointPath string,
 	query url.Values,
+	reqBody any,
 	requireAuth bool,
 	dst any,
 ) (int, []byte, error) {
@@ -95,39 +99,68 @@ func (c *Client) doJSON(
 		return 0, nil, err
 	}
 
+	var bodyReader io.Reader
+	if reqBody != nil {
+		payload, err := json.Marshal(reqBody)
+		if err != nil {
+			return 0, nil, fmt.Errorf("neodb: 序列化请求体失败: %w", err)
+		}
+		bodyReader = bytes.NewReader(payload)
+	}
+
 	fullURL := c.buildURL(endpointPath, query)
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return 0, nil, fmt.Errorf("neodb: build request: %w", err)
+		return 0, nil, fmt.Errorf("neodb: 构造请求失败: %w", err)
 	}
 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("neodb: execute request: %w", err)
+		return 0, nil, fmt.Errorf("neodb: 执行请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && dst != nil {
+		// 对常规 2xx 结构化响应采用流式解码，避免中间整包 []byte 分配；并排空尾随空白以复用 Keep-Alive 连接。
+		limited := io.LimitReader(resp.Body, maxResponseBodyBytes)
+		err := json.NewDecoder(limited).Decode(dst)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if err != nil && !errors.Is(err, io.EOF) {
+			return resp.StatusCode, nil, fmt.Errorf("neodb: 解析 JSON 响应失败: %w", err)
+		}
+		return resp.StatusCode, nil, nil
+	}
+
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("neodb: read response body: %w", err)
+		return resp.StatusCode, nil, fmt.Errorf("neodb: 读取响应体失败: %w", err)
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return resp.StatusCode, body, newAPIError(resp.StatusCode, method, fullURL, body)
 	}
-
-	if dst != nil && len(body) > 0 {
-		if err := json.Unmarshal(body, dst); err != nil {
-			return resp.StatusCode, body, fmt.Errorf("neodb: decode json response: %w", err)
-		}
-	}
 	return resp.StatusCode, body, nil
+}
+
+// buildPageQuery 统一构造标准的分页查询参数，避免在各业务接口中重复拼接。
+func buildPageQuery(page, pageSize int) url.Values {
+	query := url.Values{}
+	if page > 0 {
+		query.Set("page", strconv.Itoa(page))
+	}
+	if pageSize > 0 {
+		query.Set("page_size", strconv.Itoa(pageSize))
+	}
+	return query
 }
 
 func (c *Client) buildURL(endpointPath string, query url.Values) string {

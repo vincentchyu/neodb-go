@@ -3,6 +3,7 @@
 package neodb
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,14 +46,25 @@ func TestLivePublicAlbumAndPosts(t *testing.T) {
 	if len(posts.Data) == 0 {
 		t.Fatalf("expected non-empty live comments for %s", ruyiUUID)
 	}
-	hasComment := false
-	for _, post := range posts.Data {
-		if strings.TrimSpace(post.ExtractComment()) != "" {
-			hasComment = true
-			break
-		}
-	}
+	hasComment := slices.ContainsFunc(posts.Data, func(post Post) bool {
+		return strings.TrimSpace(post.ExtractComment()) != ""
+	})
 	if !hasComment {
 		t.Fatalf("expected at least one extracted pure-text comment from live posts")
+	}
+
+	const okComputerUUID = "2JijjtZBJhIH8uahKKKQtz"
+	okPosts, err := client.ListItemPosts(t.Context(), okComputerUUID, ListPostsParams{Type: PostTypeComment})
+	if err != nil {
+		t.Fatalf("ListItemPosts(%s) live failed: %v", okComputerUUID, err)
+	}
+	if len(okPosts.Data) == 0 {
+		t.Fatalf("expected non-empty live comments for %s", okComputerUUID)
+	}
+	hasOKComment := slices.ContainsFunc(okPosts.Data, func(post Post) bool {
+		return strings.TrimSpace(post.ExtractComment()) != ""
+	})
+	if !hasOKComment {
+		t.Fatalf("expected at least one extracted pure-text comment from %s live posts", okComputerUUID)
 	}
 }

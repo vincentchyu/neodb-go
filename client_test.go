@@ -72,9 +72,21 @@ func TestClientSearchAndCatalog(t *testing.T) {
 			if got := r.URL.Query().Get("limit"); got != "5" {
 				t.Errorf("unexpected limit param: %q", got)
 			}
-			_, _ = io.WriteString(w, `[{"uuid": "sim-1", "display_title": "相似专辑"}]`)
+			_, _ = io.WriteString(w, `{"data": [{"uuid": "sim-1", "display_title": "相似专辑"}], "pages": 1, "count": 1}`)
 		case "/item/7VVMknuzuiYJnk9bunjO4A/collection/":
-			_, _ = io.WriteString(w, `{"data": [{"uuid": "col-1", "title": "华语独立佳作"}], "pages": 1, "count": 1}`)
+			_, _ = io.WriteString(w, `{
+				"data": [{
+					"id": "https://neodb.social/collection/col-1",
+					"uuid": "col-1",
+					"title": "华语独立佳作",
+					"description": "精选独立音乐专辑",
+					"is_dynamic": true,
+					"item_count_by_category": {"music": 12},
+					"owner": {"username": "curator", "display_name": "策展人", "url": "https://neodb.social/users/curator"}
+				}],
+				"pages": 1,
+				"count": 1
+			}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -141,6 +153,9 @@ func TestClientSearchAndCatalog(t *testing.T) {
 	if err != nil || len(cols.Data) != 1 || cols.Data[0].Title != "华语独立佳作" {
 		t.Fatalf("unexpected ListItemCollections result: cols=%+v err=%v", cols, err)
 	}
+	if !cols.Data[0].IsDynamic || cols.Data[0].Description != "精选独立音乐专辑" || cols.Data[0].Owner == nil || cols.Data[0].Owner.Username != "curator" {
+		t.Fatalf("unexpected collection metadata: %+v", cols.Data[0])
+	}
 }
 
 func TestPickLocalizedTextAndItemDetailReleaseDate(t *testing.T) {
@@ -167,8 +182,10 @@ func TestPickLocalizedTextAndItemDetailReleaseDate(t *testing.T) {
 		want   string
 	}{
 		{name: "release_date", detail: ItemDetail{ReleaseDate: "2020-01-13", Year: 2019}, want: "2020-01-13"},
+		{name: "opening_date", detail: ItemDetail{OpeningDate: "2024-06-01", PubYear: 2023}, want: "2024-06-01"},
 		{name: "pub_year_month", detail: ItemDetail{PubYear: 2022, PubMonth: 3, Year: 2020}, want: "2022-03"},
 		{name: "year_only", detail: ItemDetail{Year: 2018, PubYear: 2017}, want: "2018"},
+		{name: "release_year_only", detail: ItemDetail{ReleaseYear: 2023, PubYear: 2017}, want: "2023"},
 		{name: "pub_year_only", detail: ItemDetail{PubYear: 2016}, want: "2016"},
 		{name: "empty", detail: ItemDetail{}, want: ""},
 	}
@@ -404,5 +421,81 @@ func TestRateLimitCancelAndCustomHTTPClient(t *testing.T) {
 	cancel()
 	if _, err := client.GetAlbum(ctx, "ok-1"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled during rate limit wait, got %v", err)
+	}
+}
+
+func TestListItemPostsFlexibleExtNeoDBAndAccountMoved(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/item/2JijjtZBJhIH8uahKKKQtz/posts/" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"data": [
+				{
+					"id": "p-array",
+					"account": {"username": "u1", "moved": false},
+					"ext_neodb": {
+						"tag": [{"href": "https://neodb.social/album/2JijjtZBJhIH8uahKKKQtz", "name": "OK Computer", "type": "Album"}],
+						"relatedWith": [{"type": "Comment", "content": "数组标签短评"}, {"type": "Rating", "value": 9}]
+					}
+				},
+				{
+					"id": "p-single-obj",
+					"account": {"username": "u2", "moved": null},
+					"ext_neodb": {
+						"tag": {"href": "https://neodb.deadvey.com/album/6t8tN1J6VL7P5ANYkf6tVX", "name": "OK Computer", "type": "Album"},
+						"relatedWith": {"type": "Comment", "content": "单对象标签与关系短评"}
+					}
+				},
+				{
+					"id": "p-null-tag",
+					"account": {"username": "u3", "moved": {"id": "acc-new", "username": "u3_new"}},
+					"ext_neodb": {
+						"tag": null,
+						"relatedWith": [{"type": "Comment", "content": "账号已迁移短评"}, {"type": "Rating", "value": 10}]
+					}
+				}
+			],
+			"pages": 1,
+			"count": 3
+		}`)
+	}))
+	defer srv.Close()
+
+	client := NewClient(WithBaseURL(srv.URL))
+	resp, err := client.ListItemPosts(t.Context(), "2JijjtZBJhIH8uahKKKQtz", ListPostsParams{Type: PostTypeComment})
+	if err != nil {
+		t.Fatalf("ListItemPosts failed on flexible ext_neodb/moved payload: %v", err)
+	}
+	if len(resp.Data) != 3 {
+		t.Fatalf("expected 3 posts, got %d", len(resp.Data))
+	}
+
+	if len(resp.Data[0].ExtNeoDB.Tag) != 1 || resp.Data[0].ExtractComment() != "数组标签短评" {
+		t.Errorf("unexpected p0 decode: %+v", resp.Data[0])
+	}
+	if resp.Data[0].Account.Moved == nil || resp.Data[0].Account.Moved.Moved {
+		t.Errorf("expected p0 moved=false, got %+v", resp.Data[0].Account.Moved)
+	}
+
+	if len(resp.Data[1].ExtNeoDB.Tag) != 1 || resp.Data[1].ExtNeoDB.Tag[0].Name != "OK Computer" {
+		t.Errorf("expected single object tag wrapped to slice, got %+v", resp.Data[1].ExtNeoDB.Tag)
+	}
+	if got := resp.Data[1].ExtractComment(); got != "单对象标签与关系短评" {
+		t.Errorf("expected single object relatedWith decoded, got %q", got)
+	}
+
+	if resp.Data[2].ExtNeoDB.Tag != nil {
+		t.Errorf("expected null tag to decode as nil, got %+v", resp.Data[2].ExtNeoDB.Tag)
+	}
+	if resp.Data[2].Account.Moved == nil || !resp.Data[2].Account.Moved.Moved || resp.Data[2].Account.Moved.Account == nil || resp.Data[2].Account.Moved.Account.Username != "u3_new" {
+		t.Errorf("expected nested moved account decoded, got %+v", resp.Data[2].Account.Moved)
+	}
+	if rating, ok := resp.Data[2].ExtractRating(); !ok || rating != 10 {
+		t.Errorf("unexpected rating on p2: rating=%d ok=%v", rating, ok)
 	}
 }

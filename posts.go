@@ -36,7 +36,7 @@ func (c *Client) ListItemPosts(
 
 	var resp PagedResponse[Post]
 	endpoint := fmt.Sprintf("/item/%s/posts/", url.PathEscape(trimmedUUID))
-	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, query, false, &resp); err != nil {
+	if _, _, err := c.doJSON(ctx, http.MethodGet, endpoint, query, nil, false, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
